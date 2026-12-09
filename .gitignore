@@ -39,3 +39,4 @@ experiments/results/oscillator_markov.csv
 experiments/results/oscillator_markov_pilot.csv
 experiments/results/oscillator_markov_pilot_v1.csv
 experiments/results/oscillator_markov_pilot_v2.csv
+experiments/explore/out/

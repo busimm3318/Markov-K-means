@@ -39,7 +39,7 @@ The author's algorithm:
 Amendments (each before any result of the new version). v1 (commit 696b962) scaled the move toward a
 per-step pseudo representative; v2 (commit 810ce79) scaled the Lloyd step and fixed the clusters with
 plain Lloyd steps. The author corrected the algorithm twice while the pilots were running; their
-partial pilots are kept in results/oscillator_markov_pilot_v1.csv and _v2.csv (not part of any verdict).
+partial pilots are kept in results/oscillator_markov_pilot_v1.csv and _v2.csv (not part of any verdict). This version was not run: the author moved on to the k-means-free variants of docs/results.md, section 20.
 
 Pre-registered criterion (fixed before this version's pilot). The algorithm is a meaningful
 acceleration when all of
