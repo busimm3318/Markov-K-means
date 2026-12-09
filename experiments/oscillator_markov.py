@@ -74,6 +74,7 @@ TRACKED = ("lloyd_markov", "decay", "damped")
 METHODS = ("lloyd", "squarem") + TRACKED
 WINDOW, EARLY_TOL, MIN_ITER = 10, 1e-3, 10
 MOVE_TOL = 1e-12
+TAUS = (1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4)     # stops on the relative size of the representatives' move
 MAX_ITER = 5000
 # fixed after the pilot (see pilot()); the criterion above was written before the pilot was run
 PARAMS = dict(A=None, zeta=None, omega=None)
@@ -198,6 +199,14 @@ def sse_of(X, labels, k, C):
 
 # --------------------------------------------------------------------------------------------- the run
 
+def half_gap(C):
+    """Half the distance from each center to its nearest other center (one BLAS product)."""
+    sq = (C * C).sum(1)
+    D = sq[:, None] + sq[None, :] - 2.0 * (C @ C.T)
+    np.fill_diagonal(D, np.inf)
+    return 0.5 * np.sqrt(np.maximum(D.min(1), 1e-300))
+
+
 class Damped(AcceleratedHamerly):
     """Hamerly engine stepping C + h(t) (G - C), recording every label move."""
 
@@ -218,6 +227,10 @@ class Damped(AcceleratedHamerly):
         G, counts = compute_centers(self.X, self.labels, self.centers)
         self.sse = self.xsq - float((counts * (G * G).sum(1)).sum())     # this partition with its centroids
         C = self.centers
+        # size of the representatives' move a k-means step asks for, relative to half the gap to the nearest
+        # other center (the scale at which labels start to flip); the unscaled step, so that a trough of h(t)
+        # cannot fake a stop
+        self.rel_move = float((np.sqrt(((G - C) ** 2).sum(1)) / half_gap(C)).max())
         h = h_of(t, self.kind, self.A, self.zeta, self.omega)
         C_new = G if h == 1.0 else C + h * (G - C)
         move = float(np.sqrt(((C_new - C) ** 2).sum(1)).max())
@@ -237,21 +250,36 @@ def run_tracked(X, C0, kind, params, max_iter=MAX_ITER):
     k = C0.shape[0]
     eng = Damped(X, C0, kind=kind, **params)
     scale = float(np.abs(X).max())
-    trace, early = [], None
+    trace, early, stops, pending = [], None, [], list(TAUS)
     t0 = time.perf_counter()
+    off = 0.0                                           # bookkeeping time kept off the run's clock
     it = 0
     while it < max_iter:
         changed, move = eng.step()
         it += 1
-        el = time.perf_counter() - t0
+        el = time.perf_counter() - t0 - off
         trace.append((el, eng.sse))
+        hit = [tau for tau in pending if eng.rel_move <= tau]
+        if hit:
+            b0 = time.perf_counter()
+            for tau in hit:
+                pending.remove(tau)
+            t_s = time.perf_counter()
+            Lw, nU = markov_window(eng.labels, eng.ring, it, eng.last_change)
+            settle = time.perf_counter() - t_s
+            for tau in hit:
+                stops.append(dict(tau=tau, t=it, seconds=el + settle, settle_seconds=settle, unstable=nU,
+                                  keep=eng.labels.astype(np.int16), markov=Lw.astype(np.int16)))
+            off += time.perf_counter() - b0 - settle
         if early is None and it >= max(MIN_ITER, WINDOW):
             if np.count_nonzero(eng.last_change > it - WINDOW) <= EARLY_TOL * eng.n:
+                b0 = time.perf_counter()
                 early = dict(t=it, seconds=el, labels=eng.labels.copy(), ring=eng.ring.copy(),
                              last_change=eng.last_change.copy())
+                off += time.perf_counter() - b0
         if changed == 0 and move <= MOVE_TOL * scale:
             break
-    conv_secs = time.perf_counter() - t0
+    conv_secs = time.perf_counter() - t0 - off
     L = eng.labels.copy()
     # step 5: the Markov finish over the whole run
     t1 = time.perf_counter()
@@ -266,6 +294,13 @@ def run_tracked(X, C0, kind, params, max_iter=MAX_ITER):
                seconds=conv_secs + markov_secs, sse=sse_m, sse_converged=sse_conv,
                markov_moved=int((Lm != L).sum()), markov_moved_window=int((Lw != L).sum()),
                sse_markov_window=sse_of(X, Lw, k, eng.centers), unstable_at_end=nU, events=len(ev_i))
+    out["stops"] = []
+    for st in stops:
+        out["stops"].append(dict(tau=st["tau"], t=st["t"], seconds=st["seconds"], unstable=st["unstable"],
+                                 settle_seconds=st["settle_seconds"],
+                                 err_keep=float((st["keep"] != L).mean()), err_markov=float((st["markov"] != L).mean()),
+                                 sse_keep=sse_of(X, st["keep"].astype(np.int64), k, eng.centers),
+                                 sse_markov=sse_of(X, st["markov"].astype(np.int64), k, eng.centers)))
     if early is not None:
         t2 = time.perf_counter()
         Le, nUe = markov_window(early["labels"], early["ring"], early["t"], early["last_change"])
