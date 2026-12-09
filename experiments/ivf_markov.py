@@ -14,16 +14,28 @@ centroids. Only the centroids change here; the search engine is FAISS's own.
                (FAISS's default initialisation), seeds 0 and 1
 
     centroids  faiss10, faiss25   faiss.Kmeans with niter = 10 / 25 (Lloyd; 25 is FAISS's default)
-               converged          incremental Hamerly (experiments/accel_engines.py) until no label changes
-               markov             MarkovKMeans(algorithm="hamerly") with its 0.5 defaults (stop, settlement,
-                                  pseudo representatives); centroids = its cluster_centers_
-               markov06           the same with the 0.6 path (stop_rule="unstable", assign_rule="oscillation")
+               All other methods run on the same computation as FAISS (FaissLloyd below): each Lloyd
+               iteration assigns with FAISS's IndexFlatL2 search (float32 GEMM, all threads) and takes the
+               means; an emptied cluster is refilled by FAISS's split rule.
+               lloyd25            FaissLloyd for 25 iterations (checks that the engine matches faiss25)
+               converged          FaissLloyd until no label changes
+               markov             FaissLloyd with the Markov layer as MarkovKMeans 0.5 runs it: the full monitor
+                                  (stop_rule="monitor"), history settlement (assign_rule="history") and pseudo
+                                  representatives; centroids = the means of its final labels (center_update="hard")
+               markov06           the same with the 0.6 path: history-free stop_rule="unstable",
+                                  assign_rule="oscillation", pseudo representatives
                recall_stop        a simplified version of "early termination by recall" (SuperKMeans, 2026):
-                                  Hamerly, and after each iteration the recall@10 at nprobe = 16 of 1,000 held-out
-                                  base vectors searched among the training sample; stop at the first iteration
-                                  t >= 3 with recall(t) - recall(t - 2) < 0.001 (its evaluations are timed)
-               Each is trained in its own process (no thread-pool interference), its time measured there
-               after its compiled kernels were loaded on a small slice (FAISS needs no such step).
+                                  FaissLloyd, and after each iteration the recall@10 at nprobe = 16 of 1,000
+                                  held-out base vectors searched among the training sample; stop at the first
+                                  iteration t >= 3 with recall(t) - recall(t - 2) < 0.001 (evaluations timed)
+               Each is trained in its own process, its time measured there after its compiled kernels were
+               loaded on a small slice.
+               Amendment (before any Markov result was seen): the first version ran converged, markov,
+               markov06 and recall_stop on markov-kmeans' float64 numba Hamerly engine, about 3x slower per
+               iteration than FAISS at nlist = 1024 (SIFT seed 0: converged 402 s for 230 iterations against
+               faiss25's 13.8 s for 25); at the author's request they now run on the same computation as
+               FAISS. The criterion is unchanged; the partial first run is kept in
+               results/ivf_markov_hamerly_partial.csv.
 
     search     nprobe = 1, 2, 4, ..., 256: recall@10 against the exact top-10, distances computed per query
                (FAISS's ndis: the vectors scanned, independent of the machine) and the search time.
@@ -62,7 +74,7 @@ OUT = os.path.join(RESULTS, "ivf_markov.csv")
 DATASETS = ("sift", "glove", "dbpedia")
 SEEDS = (0, 1)
 NLIST = 1024
-METHODS = ("faiss10", "faiss25", "converged", "markov", "markov06", "recall_stop")
+METHODS = ("faiss10", "faiss25", "lloyd25", "converged", "markov", "markov06", "recall_stop")
 NPROBES = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 TARGETS = (0.90, 0.95)
 VAL_NPROBE, VAL_Q = 16, 1000
@@ -135,11 +147,92 @@ def prepare(name, seed):
     np.save(p + "-C0.npy", C0)
 
 
-def _centroids(eng):
-    m = eng.cnt > 0
-    C = eng.centers.copy()
-    C[m] = eng.S[m] / eng.cnt[m, None]
-    return C
+class FaissLloyd:
+    """Lloyd's iteration computed as faiss.Clustering does it: IndexFlatL2 assignment (float32 GEMM), means,
+    FAISS's split rule for emptied clusters. Interface of markov_kmeans._engines (labels, centers, step,
+    movers, nearest)."""
+
+    exact = True
+
+    def __init__(self, X32, X64, C0, seed):
+        import faiss
+
+        self.faiss = faiss
+        self.X, self.X64 = X32, X64
+        self.n, self.d = X32.shape
+        self.k = C0.shape[0]
+        self.rng = np.random.RandomState(seed + 1234)
+        self.centers = np.ascontiguousarray(C0, dtype=np.float32)
+        self.labels = self._assign(self.centers)
+        self.movers = np.empty(0, dtype=np.int64)
+        self.n_dist = self.n * self.k
+
+    def _assign(self, C):
+        index = self.faiss.IndexFlatL2(self.d)
+        index.add(np.ascontiguousarray(C, dtype=np.float32))
+        return index.search(self.X, 1)[1].ravel().astype(np.int64)
+
+    def means(self, labels, split=True):
+        from scipy.sparse import csr_matrix
+
+        cnt = np.bincount(labels, minlength=self.k).astype(np.float64)
+        A = csr_matrix((np.ones(self.n), (labels, np.arange(self.n))), shape=(self.k, self.n))
+        S = np.asarray(A @ self.X64)
+        C = self.centers.astype(np.float64).copy()
+        m = cnt > 0
+        C[m] = S[m] / cnt[m, None]
+        if split and not m.all():                 # faiss Clustering.cpp, split_clusters
+            EPS = 1.0 / 1024
+            for ci in np.flatnonzero(~m):
+                cj = 0
+                while True:
+                    p = (cnt[cj] - 1.0) / float(self.n - self.k)
+                    if self.rng.rand() < p:
+                        break
+                    cj = (cj + 1) % self.k
+                C[ci] = C[cj]
+                sign = np.where(np.arange(self.d) % 2 == 0, 1.0, -1.0)
+                C[ci] *= 1 + sign * EPS
+                C[cj] *= 1 - sign * EPS
+                cnt[ci] = cnt[cj] // 2
+                cnt[cj] -= cnt[ci]
+        return C
+
+    def step(self):
+        self.centers = self.means(self.labels).astype(np.float32)
+        L = self._assign(self.centers)
+        self.movers = np.flatnonzero(L != self.labels)
+        self.labels = L
+        return len(self.movers)
+
+    def nearest(self, C, inplace=False):
+        L = self._assign(C)
+        if inplace:
+            self.labels = L
+        return L, self.n * self.k
+
+
+def _markov_finish(X64, eng, mon, regime, assign_rule):
+    """Settlement and pseudo representatives as MarkovKMeans.fit does them; returns the final labels."""
+    from markov_kmeans import _rules
+    from markov_kmeans.estimator import pseudo_finish
+
+    W = mon.params.window
+    L = eng.labels.copy()
+    U = mon.unstable().astype(np.int64)
+    if mon.history:
+        Hw = mon.window(U)
+        n_sw = _rules.switches(Hw)
+    else:
+        Hw, n_sw = None, mon.switch_counts(U)
+    rule = assign_rule if (Hw is not None or regime != "oscillation") else "keep"
+    labels_U, S, P, osc = _rules.settle(Hw, L[U], rule=rule, n_clusters=eng.k, regime=regime, n_switches=n_sw,
+                                        width=W + 1)
+    if mon.t < 2:
+        out = L.copy()
+        out[U] = labels_U
+        return out
+    return pseudo_finish(X64, eng, mon, L, None, U, S, P, osc, inplace=True, labels_U=labels_U)[0]
 
 
 def _val_recall(xt, labels, C, xv, gtv, nprobe):
@@ -159,30 +252,64 @@ def _val_recall(xt, labels, C, xv, gtv, nprobe):
     return hits / (10 * len(xv))
 
 
-def _warmup(method, X, C0):
-    """Load the compiled kernels on a small slice first, so that the timed run does not pay for it."""
-    from threadpoolctl import threadpool_limits
+def _warmup(method, X32, X64, C0, seed):
+    """Run the method briefly on a small slice so that the timed run pays no compilation or loading."""
+    Xs, Xs64, Cs = np.ascontiguousarray(X32[:6000]), np.ascontiguousarray(X64[:6000]), np.ascontiguousarray(C0[:16])
+    _fit(method, Xs, Xs64, Cs, seed, None, None, max_iter=12)
 
-    Xs, Cs = np.ascontiguousarray(X[:4000]), np.ascontiguousarray(C0[:16])
-    with threadpool_limits(limits=1, user_api="blas"):
-        if method in ("converged", "recall_stop"):
-            from experiments.accel_engines import Hamerly
 
-            eng = Hamerly(Xs, Cs)
-            for _ in range(3):
-                eng.step()
-            _val_recall(Xs, eng.labels, _centroids(eng), Xs[:5], np.zeros((5, 10), dtype=np.int64), 2)
-        else:
-            from markov_kmeans import MarkovKMeans
+def _fit(method, X32, X64, C0, seed, xv, gtv, max_iter=3000):
+    """(centroids, meta) of one FaissLloyd-based method."""
+    from markov_kmeans import _rules
 
-            kw = dict(stop_rule="unstable", assign_rule="oscillation") if method == "markov06" else {}
-            MarkovKMeans(n_clusters=16, init=Cs, algorithm="hamerly", max_iter=30, **kw).fit(Xs)
+    eng = FaissLloyd(X32, X64, C0, seed)
+    meta = {}
+    if method == "lloyd25":
+        for _ in range(25 if max_iter >= 25 else max_iter):
+            eng.step()
+        return eng.means(eng.labels), dict(iterations=25)
+    if method in ("converged", "recall_stop"):
+        rec, it, stopped = [], 0, None
+        while it < max_iter:
+            ch = eng.step()
+            it += 1
+            if method == "recall_stop" and xv is not None:
+                rec.append(_val_recall(X32, eng.labels, eng.means(eng.labels, split=False), xv, gtv, VAL_NPROBE))
+                if it >= 3 and rec[-1] - rec[-3] < 1e-3:
+                    stopped = "recall"
+                    break
+            if ch == 0:
+                stopped = "converged"
+                break
+        return eng.means(eng.labels), dict(iterations=it, stop=stopped, val_recall=rec[-1] if rec else None)
+    rule, assign = ("unstable", "oscillation") if method == "markov06" else ("monitor", "history")
+    mon = _rules.StateMonitor(eng.n, eng.k, _rules.StopParams(), exact=True, rule=rule, history=(rule != "unstable"))
+    mon.push(eng.labels, eng.centers)
+    it, stop_reason, regime = 0, "max_iter", "running"
+    while it < max_iter:
+        ch = eng.step()
+        it += 1
+        mon.push(eng.labels, eng.centers, ch, movers=eng.movers)
+        stop, regime, _ = mon.assess()
+        if stop:
+            stop_reason = regime
+            break
+    if stop_reason == "converged":
+        labels = eng.labels
+    else:
+        if regime == "running":
+            regime = "drift"
+        labels = _markov_finish(X64, eng, mon, regime, assign)
+    from markov_kmeans._kernels import compute_centers
+
+    C = compute_centers(X64, np.asarray(labels, dtype=np.int64), eng.centers.astype(np.float64))[0]
+    meta.update(iterations=it, stop=stop_reason, moved_by_finish=int((np.asarray(labels) != eng.labels).sum())
+                if stop_reason != "converged" else 0)
+    return C, meta
 
 
 def train(name, seed, method):
     """Runs in its own process: centroids and timing of one method."""
-    from threadpoolctl import threadpool_limits
-
     p = prefix(name, seed)
     xt32 = np.load(p + "-xt.npy")
     C0 = np.load(p + "-C0.npy").astype(np.float64)
@@ -198,39 +325,12 @@ def train(name, seed, method):
         meta.update(seconds=time.perf_counter() - t0, iterations=niter)
         C = km.centroids.astype(np.float64)
     else:
-        X = np.ascontiguousarray(xt32, dtype=np.float64)
-        _warmup(method, X, C0)
-        with threadpool_limits(limits=1, user_api="blas"):
-            if method in ("converged", "recall_stop"):
-                from experiments.accel_engines import Hamerly
-
-                xv, gtv = np.load(p + "-xv.npy").astype(np.float64), np.load(p + "-gtv.npy")
-                t0 = time.perf_counter()
-                eng = Hamerly(X, C0)
-                rec, it, stopped = [], 0, None
-                while it < 3000:
-                    ch = eng.step()
-                    it += 1
-                    if method == "recall_stop":
-                        rec.append(_val_recall(X, eng.labels, _centroids(eng), xv, gtv, VAL_NPROBE))
-                        if it >= 3 and rec[-1] - rec[-3] < 1e-3:
-                            stopped = "recall"
-                            break
-                    if ch == 0:
-                        stopped = "converged"
-                        break
-                C = _centroids(eng)
-                meta.update(seconds=time.perf_counter() - t0, iterations=it, stop=stopped,
-                            val_recall=rec[-1] if rec else None)
-            else:
-                from markov_kmeans import MarkovKMeans
-
-                kw = dict(stop_rule="unstable", assign_rule="oscillation") if method == "markov06" else {}
-                t0 = time.perf_counter()
-                est = MarkovKMeans(n_clusters=k, init=C0, algorithm="hamerly", **kw).fit(X)
-                meta.update(seconds=time.perf_counter() - t0, iterations=int(est.n_iter_), stop=est.stop_reason_,
-                            pseudo_accepted=bool(est.pseudo_accepted_))
-                C = est.cluster_centers_
+        X64 = np.ascontiguousarray(xt32, dtype=np.float64)          # for the means and the Markov kernels
+        xv, gtv = np.load(p + "-xv.npy"), np.load(p + "-gtv.npy")
+        _warmup(method, xt32, X64, C0, seed)
+        t0 = time.perf_counter()
+        C, m = _fit(method, xt32, X64, C0, seed, xv, gtv)
+        meta.update(seconds=time.perf_counter() - t0, **m)
     np.save(f"{p}-{method}.npy", C.astype(np.float32))
     with open(f"{p}-{method}.json", "w") as f:
         json.dump(meta, f)
