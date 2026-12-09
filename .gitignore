@@ -35,3 +35,5 @@ experiments/results/stability_markov.csv
 experiments/results/stability_markov_pilot.csv
 experiments/results/ivf_markov.csv
 experiments/results/ivf_markov_pilot.csv
+experiments/results/oscillator_markov.csv
+experiments/results/oscillator_markov_pilot.csv
