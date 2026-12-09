@@ -1,46 +1,47 @@
-"""Damped-oscillator pseudo representatives: overshoot first, settle later.
+"""Damped-oscillator k-means: each Lloyd step scaled by a damped harmonic oscillator.
 
-Proposal (the author's): at every Lloyd step, take the pseudo representative (the long-run point of
-each center's chain, as Markov-K-means 0.4 computes it at the end of a run) and move toward it by a
-factor that follows a damped harmonic oscillator, so that the centers overshoot early and settle
-as the run goes on.
+The author's algorithm:
+    1. t = 0: k random data points as centers (distinct points)
+    2. G_t = the centers one k-means (Lloyd) step would give: assign every point to the nearest of
+       C_{t-1}, take the centroids
+    3. C_t = C_{t-1} + h(t) (G_t - C_{t-1}),   h(t) = 1 + A exp(-zeta omega t) cos(omega sqrt(1 - zeta^2) t)
+       (the step overshoots first and settles to the plain Lloyd step as the oscillation dies out)
+    4. repeat until the centers stop changing, in practice until a step leaves every label unchanged;
+       then k-means (plain Lloyd steps) fixes the clusters: stop at the first Lloyd step that changes
+       no label (a Lloyd fixed point)
 
-    step t      G_t = centroids of the labels induced by the current centers C_t   (Lloyd map)
-                P_t = pseudo representatives: per center, the fixed point a / (1 - rho) of the
-                      AR(1) map G = a + rho C fitted by least squares to the last W = 10 pairs
-                      (C_s, G_s) and the current one; rho clipped to [0, 0.95] (as in 0.4)
-                C_{t+1} = G_t + h(t) (P_t - G_t)
-    h(t)        oscillator     1 + A exp(-zeta omega t) cos(omega sqrt(1 - zeta^2) t), clipped at 0
-                decay          1 + A exp(-zeta omega t)      (the same envelope without the oscillation)
-                chain1         1                              (the pseudo representative at every step)
-                lloyd          0                              (plain Lloyd)
+    methods     lloyd          h = 1 (plain Lloyd)
+                damped         the algorithm above, every step taken as computed
+                damped_guard   the same with the energy safeguard of experiments/accelerate.py: a scaled step
+                               that raises the SSE (of the centers with the labels they induce) is replaced by
+                               the plain Lloyd step from the last kept state
+                decay          h(t) = 1 + A exp(-zeta omega t): the same envelope without the oscillation
+                squarem        SQUAREM (scheme S3, Varadhan & Roland 2008) with the same safeguard, the fastest
+                               extrapolation in experiments/accelerate.py: the existing method to beat
+    engine      the Hamerly engine (markov_kmeans) under all of them; one BLAS thread
+    data        the 28 configurations of section 15 (GMM 10^6 x 16 with k = 50, covtype, MNIST, USCensus1990;
+                k = 16, 64, 256), all methods from the same random distinct data points (step 1)
+    parameters  A, zeta, omega chosen on three pilot configurations outside the grid (GMM 2 x 10^5
+                sep 1.5 k = 50 seed 7, covtype k = 32 seed 9, MNIST k = 32 seed 9) from A in {0.25, 0.5, 1},
+                zeta in {0.1, 0.3, 0.7}, omega in {0.1, 0.3, 1} rad per step: the smallest median ratio of
+                time to convergence to Lloyd's among the combinations whose final SSE is within 0.1 % of
+                Lloyd's on all three (if none, the smallest median ratio); then fixed in PARAMS
+    measures    time and steps to convergence; time until the SSE is within 10^-3 of Lloyd's final SSE;
+                final SSE relative to Lloyd's
 
-A fixed point of Lloyd's map is a fixed point of every variant (there G = C and P = C), so all
-of them stop at a Lloyd fixed point (labels unchanged under their centroids). All run on the
-Hamerly engine of experiments/accelerate.py with its safeguard: a proposal is kept only if the
-energy (the SSE of the centers with the labels they induce) does not rise, else the step falls
-back to the plain Lloyd step from the last kept state. "oscillator_raw" is the oscillator
-without the safeguard (every proposal kept). SQUAREM (scheme S3, Varadhan & Roland 2008) on the
-same engine is the existing extrapolation to beat (the fastest in experiments/accelerate.py).
+Amendment (before any result of this version): the first version of this study (commit 696b962)
+scaled the move toward the per-step pseudo representative (an AR(1) fixed point of each center's
+recent path) instead of the Lloyd step. The author replaced it with the algorithm above while its
+pilot was running; the partial pilot is kept in results/oscillator_markov_pilot_v1.csv (all
+combinations 1.3-3.1x slower than Lloyd on the three pilot configurations, SQUAREM 0.61-1.07x).
 
-    configurations  the 28 exact configurations of section 15 (experiments/accelerators_markov.py):
-                    GMM 10^6 x 16 (k = 50, two separations x two seeds), covtype, MNIST
-                    (k = 16, 64, 256; seeds 0-2), USCensus1990 (k = 16, 64; seeds 0-2); k-means++
-                    seeding; one BLAS thread, numba threads as available
-    parameters      A, zeta, omega chosen on three pilot configurations that are not in the grid
-                    (GMM 2 x 10^5 sep 1.5, covtype k = 32 seed 9, MNIST k = 32 seed 9) from
-                    A in {0.5, 1, 2}, zeta in {0.1, 0.3, 0.7}, omega in {0.1, 0.3, 1} rad per
-                    iteration: the smallest median time-to-convergence ratio to Lloyd; then fixed
-    measures        time and iterations to convergence (the Lloyd fixed point); time to an
-                    energy within 10^-3 of Lloyd's final SSE; final SSE relative to Lloyd's
-
-Pre-registered criterion (fixed before the main runs, after the pilot). The oscillator is a
-meaningful acceleration when all of
-    O1  its time to convergence is at most 0.8x plain Lloyd's in at least 2/3 of the 28 configurations,
-    O2  its median time ratio to SQUAREM is at most 1.0 (not slower than the existing extrapolation),
-    Q   its final SSE is at most Lloyd's + 0.1 % in every configuration.
-Reported alongside (not part of the verdict): O3 the oscillation itself helps when the median time
-ratio of oscillator to decay is at most 0.95, and of oscillator to chain1 at most 0.95.
+Pre-registered criterion (fixed before the pilot of this version). The damped-oscillator k-means
+is a meaningful acceleration when all of
+    D1  its time to convergence is at most 0.8x Lloyd's in at least 2/3 of the 28 configurations,
+    D2  its median time ratio to SQUAREM is at most 1.0,
+    Q   its median final SSE is at most Lloyd's + 0.1 %, and no configuration is worse than + 1 %.
+Reported alongside: the oscillation itself helps when the median time ratio of damped to decay is at
+most 0.95; damped_guard is judged by the same D1, D2, Q.
 
     python -m experiments.oscillator_markov pilot     # -> results/oscillator_markov_pilot.csv
     python -m experiments.oscillator_markov run       # -> results/oscillator_markov.csv
@@ -60,79 +61,92 @@ from experiments.accelerate import AcceleratedHamerly
 RESULTS = os.path.join(os.path.dirname(__file__), "results")
 OUT = os.path.join(RESULTS, "oscillator_markov.csv")
 PILOT = os.path.join(RESULTS, "oscillator_markov_pilot.csv")
-METHODS = ("lloyd", "squarem", "chain1", "decay", "oscillator", "oscillator_raw")
-WINDOW, RHO_MAX = 10, 0.95
+METHODS = ("lloyd", "squarem", "decay", "damped", "damped_guard")
 MAX_ITER = 5000
 # fixed after the pilot (see pilot()); the criterion above was written before the pilot was run
 PARAMS = dict(A=None, zeta=None, omega=None)
-PILOT_GRID = [(A, z, w) for A in (0.5, 1.0, 2.0) for z in (0.1, 0.3, 0.7) for w in (0.1, 0.3, 1.0)]
+PILOT_GRID = [(A, z, w) for A in (0.25, 0.5, 1.0) for z in (0.1, 0.3, 0.7) for w in (0.1, 0.3, 1.0)]
 PILOT_CONFIGS = [("pilot", None, None, 50, 7), ("covtype", None, None, 32, 9), ("mnist", None, None, 32, 9)]
 
 
 def h_of(t, method, A, zeta, omega):
-    if method == "chain1":
+    """Scale of the Lloyd step at step t (t = 1, 2, ...)."""
+    if method == "lloyd":
         return 1.0
     env = A * np.exp(-zeta * omega * t)
     if method == "decay":
         return 1.0 + env
-    return max(0.0, 1.0 + env * np.cos(omega * np.sqrt(max(1.0 - zeta * zeta, 0.0)) * t))
+    return 1.0 + env * np.cos(omega * np.sqrt(max(1.0 - zeta * zeta, 0.0)) * t)
 
 
-def fixed_point(Cs, Gs, rho_max=RHO_MAX):
-    """Per center, the fixed point a / (1 - rho) of the map G = a + rho C fitted to the pairs (C_s, G_s)."""
-    x, y = np.asarray(Cs), np.asarray(Gs)
-    mx, my = x.mean(0), y.mean(0)
-    num = ((x - mx) * (y - my)).sum((0, 2))
-    den = ((x - mx) ** 2).sum((0, 2))
-    rho = np.clip(np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0), 0.0, rho_max)
-    return (my - rho[:, None] * mx) / (1.0 - rho)[:, None]
+def random_centers(X, k, seed):
+    """k distinct data points chosen at random (step 1)."""
+    rng = np.random.default_rng(seed)
+    m = min(len(X), 8 * k)
+    cand = X[rng.choice(len(X), m, replace=False)]
+    _, first = np.unique(cand, axis=0, return_index=True)
+    pick = np.sort(first)[:k]
+    if len(pick) < k:
+        raise ValueError("fewer than k distinct points in the candidate sample")
+    return np.ascontiguousarray(cand[pick], dtype=np.float64)
 
 
-class OscillatorHamerly(AcceleratedHamerly):
-    """AcceleratedHamerly with the damped-oscillator pseudo representative (and its controls)."""
+class DampedHamerly(AcceleratedHamerly):
+    """Hamerly engine whose center update is C + h(t) (G - C); plain Lloyd once a step changes no label."""
 
-    def __init__(self, X, C0, method="oscillator", A=1.0, zeta=0.3, omega=0.3, guard=True):
-        base = "lloyd" if method in ("chain1", "decay", "oscillator") else method
-        super().__init__(X, C0, method=base, memory=WINDOW, period=WINDOW)
-        self.kind = method
-        self.A, self.zeta, self.omega, self.guard = A, zeta, omega, guard
+    def __init__(self, X, C0, method="damped", A=0.5, zeta=0.3, omega=0.3, guard=False):
+        super().__init__(X, C0, method="lloyd")
+        self.kind, self.guard = method, guard
+        self.A, self.zeta, self.omega = A, zeta, omega
+        self.final = method == "lloyd"
+        self.final_step = None
 
-    def _propose(self):
-        if self.kind not in ("chain1", "decay", "oscillator"):
-            return super()._propose()
-        C, G = self.hist[-1]
-        if len(self.hist) < 2:
-            return G, False
-        h = self.hist[-WINDOW:]
-        P = fixed_point([c for c, _ in h], [g for _, g in h])
-        f = h_of(self.k_steps, self.kind, self.A, self.zeta, self.omega)
-        return G + f * (P - G), f != 0.0
+    def _rejected(self, E):
+        return self.guard and E > self.E_keep + 1e-12 * self.xsq
 
     def step(self):
-        if self.guard:
-            return super().step()
         self.k_steps += 1
         E, G = self._energy_G()
+        changed = 0
+        if self.pending and self._rejected(E):             # safeguard: back to the plain step from the kept state
+            self.rejected += 1
+            self._reset()
+            changed += self._move_to(self.G_keep)
+            E, G = self._energy_G()
+        self.pending = False
         self._keep(E, G)
-        C_next, accel = self._propose()
-        self.proposals += int(accel)
-        moved = self._move_to(C_next)
-        if moved == 0 and accel:                 # labels unchanged under the proposal: settle with a Lloyd step
+        C = self.centers
+        h = 1.0 if self.final else h_of(self.k_steps, self.kind, self.A, self.zeta, self.omega)
+        scaled = h != 1.0
+        self.proposals += int(scaled)
+        moved = self._move_to(C + h * (G - C) if scaled else G)
+        changed += moved
+        self.pending = scaled
+        if moved == 0 and scaled:
+            # the step left every label unchanged: fix the clusters with plain k-means from here on
+            self.final = True
+            self.final_step = self.k_steps
             E2, G2 = self._energy_G()
+            if self._rejected(E2):
+                self.rejected += 1
+                self._reset()
+                changed += self._move_to(self.G_keep)
+                E2, G2 = self._energy_G()
+            self.pending = False
             self._keep(E2, G2)
-            moved += self._move_to(G2)
-        return moved
+            changed += self._move_to(G2)
+        return changed
 
 
 def engine(X, C0, method, params):
-    if method in ("lloyd", "squarem"):
-        return AcceleratedHamerly(X, C0, method=method)
-    kind = "oscillator" if method == "oscillator_raw" else method
-    return OscillatorHamerly(X, C0, method=kind, guard=method != "oscillator_raw", **params)
+    if method == "squarem":
+        return AcceleratedHamerly(X, C0, method="squarem")
+    kind = "damped" if method == "damped_guard" else method
+    return DampedHamerly(X, C0, method=kind, guard=method == "damped_guard", **params)
 
 
 def run_one(X, C0, method, params, max_iter=MAX_ITER):
-    """Run to the Lloyd fixed point; (summary, trace of (seconds, energy of the last kept state))."""
+    """Run to the Lloyd fixed point; (summary, trace of (seconds, SSE of the last kept state))."""
     eng = engine(X, C0, method, params)
     trace = []
     t0 = time.perf_counter()
@@ -144,9 +158,9 @@ def run_one(X, C0, method, params, max_iter=MAX_ITER):
         if ch == 0:
             break
     secs = time.perf_counter() - t0
-    E = eng.energy()
-    return dict(method=method, iterations=it, seconds=secs, converged=ch == 0, sse=E, passes=eng.passes,
-                proposals=eng.proposals, rejected=eng.rejected), np.array(trace)
+    return dict(method=method, iterations=it, seconds=secs, converged=ch == 0, sse=eng.energy(), passes=eng.passes,
+                proposals=eng.proposals, rejected=eng.rejected,
+                final_from=getattr(eng, "final_step", None)), np.array(trace)
 
 
 def time_to(trace, target):
@@ -154,133 +168,121 @@ def time_to(trace, target):
     return float(trace[ok[0], 0]) if len(ok) else np.nan
 
 
-def run_config(cfg, methods, params, warm=True):
-    from sklearn.cluster import kmeans_plusplus
-    from threadpoolctl import threadpool_limits
-
+def _load(cfg):
     from experiments.accelerators_markov import config_key, dataset
 
     name, sep, data_seed, k, seed = cfg
-    key = config_key(name, sep, data_seed, k, seed)
     X = dataset(name, sep, data_seed)
-    C0, _ = kmeans_plusplus(X, k, random_state=seed)
-    rows, traces = [], {}
-    with threadpool_limits(limits=1, user_api="blas"):
-        if warm:                                  # compile the kernels outside the timed runs
-            run_one(X[:2000], C0, "oscillator", params, max_iter=3)
-            run_one(X[:2000], C0, "squarem", params, max_iter=3)
-        for m in methods:
-            r, tr = run_one(X, C0, m, params)
-            r.update(config=key, dataset=name, n=X.shape[0], d=X.shape[1], k=k, seed=seed, **params)
-            rows.append(r)
-            traces[m] = tr
-    base = next(r for r in rows if r["method"] == "lloyd")
-    for r in rows:
-        r["time_ratio"] = r["seconds"] / base["seconds"]
-        r["iter_ratio"] = r["iterations"] / base["iterations"]
-        r["sse_vs_lloyd"] = r["sse"] / base["sse"] - 1
-        r["t_1e-3"] = time_to(traces[r["method"]], base["sse"] * (1 + 1e-3))
-        r["t_1e-3_ratio"] = r["t_1e-3"] / time_to(traces["lloyd"], base["sse"] * (1 + 1e-3))
-    return rows
+    return config_key(*cfg), X, random_centers(X, k, seed)
+
+
+def _warm(X, C0):
+    run_one(X[:2000], C0, "damped", dict(A=0.5, zeta=0.3, omega=0.3), max_iter=3)
+    run_one(X[:2000], C0, "squarem", {}, max_iter=3)
+
+
+def _row(r, base, key, cfg, X, params):
+    r.update(config=key, dataset=cfg[0], n=X.shape[0], d=X.shape[1], k=cfg[3], seed=cfg[4],
+             A=params.get("A"), zeta=params.get("zeta"), omega=params.get("omega"),
+             time_ratio=r["seconds"] / base["seconds"], iter_ratio=r["iterations"] / base["iterations"],
+             sse_vs_lloyd=r["sse"] / base["sse"] - 1)
+    return r
 
 
 def pilot():
-    """Choose (A, zeta, omega) on configurations outside the grid; Lloyd, SQUAREM and chain1 once per configuration."""
-    from sklearn.cluster import kmeans_plusplus
     from threadpoolctl import threadpool_limits
 
-    from experiments.accelerators_markov import GRID, config_key, dataset
+    from experiments.accelerators_markov import GRID
 
     assert not set(PILOT_CONFIGS) & set(GRID)
     rows = []
     for cfg in PILOT_CONFIGS:
-        name, sep, data_seed, k, seed = cfg
-        key = config_key(*cfg)
-        X = dataset(name, sep, data_seed)
-        C0, _ = kmeans_plusplus(X, k, random_state=seed)
+        key, X, C0 = _load(cfg)
         with threadpool_limits(limits=1, user_api="blas"):
-            run_one(X[:2000], C0, "oscillator", dict(A=1.0, zeta=0.3, omega=0.3), max_iter=3)
-            run_one(X[:2000], C0, "squarem", {}, max_iter=3)
-            runs = [(m, {}) for m in ("lloyd", "squarem", "chain1")]
-            runs += [("oscillator", dict(A=A, zeta=z, omega=w)) for A, z, w in PILOT_GRID]
+            _warm(X, C0)
+            runs = [("lloyd", {}), ("squarem", {})]
+            runs += [("damped", dict(A=A, zeta=z, omega=w)) for A, z, w in PILOT_GRID]
             base = None
             for m, params in runs:
-                r, _ = run_one(X, C0, m, params if m != "chain1" else dict(A=0.0, zeta=0.0, omega=0.0))
+                r, tr = run_one(X, C0, m, params)
                 base = base or r
-                r.update(config=key, A=params.get("A"), zeta=params.get("zeta"), omega=params.get("omega"),
-                         time_ratio=r["seconds"] / base["seconds"], iter_ratio=r["iterations"] / base["iterations"],
-                         sse_vs_lloyd=r["sse"] / base["sse"] - 1)
-                rows.append(r)
-                print(f"{key:24s} {m:10s} A {params.get('A', '-')!s:4s} zeta {params.get('zeta', '-')!s:4s} "
+                rows.append(_row(r, base, key, cfg, X, params))
+                print(f"{key:24s} {m:8s} A {params.get('A', '-')!s:4s} zeta {params.get('zeta', '-')!s:4s} "
                       f"omega {params.get('omega', '-')!s:4s} it {r['iterations']:5d} time {r['time_ratio']:.3f}  "
-                      f"sse {r['sse_vs_lloyd']:+.1e}  rejected {r['rejected']}", flush=True)
+                      f"sse {r['sse_vs_lloyd']:+.1e}", flush=True)
                 pd.DataFrame(rows).to_csv(PILOT, index=False)
     return pick(pd.DataFrame(rows))
 
 
 def pick(df):
-    o = df[df.method == "oscillator"]
-    s = o.groupby(["A", "zeta", "omega"]).time_ratio.median().sort_values()
-    print(s.head(10).round(3).to_string())
-    A, z, w = s.index[0]
-    return dict(A=float(A), zeta=float(z), omega=float(w))
+    d = df[df.method == "damped"]
+    g = d.groupby(["A", "zeta", "omega"])
+    s = pd.DataFrame({"median_time_ratio": g.time_ratio.median(), "max_sse": g.sse_vs_lloyd.max()})
+    ok = s[s.max_sse <= 1e-3]
+    print(s.sort_values("median_time_ratio").round(4).head(12).to_string())
+    best = (ok if len(ok) else s).median_time_ratio.idxmin()
+    return dict(A=float(best[0]), zeta=float(best[1]), omega=float(best[2]))
 
 
 def run(out=OUT, methods=METHODS):
-    from experiments.accelerators_markov import GRID
+    from threadpoolctl import threadpool_limits
+
+    from experiments.accelerators_markov import GRID, config_key
 
     if PARAMS["A"] is None:
         raise SystemExit("fix PARAMS from the pilot first")
     old = pd.read_csv(out) if os.path.exists(out) else None
     done = set(old.config) if old is not None else set()
-    from experiments.accelerators_markov import config_key
-
     for cfg in GRID:
-        key = config_key(*cfg)
-        if key in done:
+        if config_key(*cfg) in done:
             continue
         t0 = time.perf_counter()
-        rows = run_config(cfg, methods, PARAMS)
+        key, X, C0 = _load(cfg)
+        rows, traces = [], {}
+        with threadpool_limits(limits=1, user_api="blas"):
+            _warm(X, C0)
+            for m in methods:
+                r, traces[m] = run_one(X, C0, m, PARAMS)
+                rows.append(r)
+        base = rows[0]
+        t_base = time_to(traces["lloyd"], base["sse"] * (1 + 1e-3))
+        for r in rows:
+            _row(r, base, key, cfg, X, PARAMS)
+            r["t_1e-3"] = time_to(traces[r["method"]], base["sse"] * (1 + 1e-3))
+            r["t_1e-3_ratio"] = r["t_1e-3"] / t_base
         df = pd.DataFrame(rows)
         old = df if old is None else pd.concat([old, df], ignore_index=True)
         old.to_csv(out, index=False)
         print(f"{key} ({time.perf_counter() - t0:.0f}s)", flush=True)
         for r in rows:
-            print(f"  {r['method']:15s} it {r['iterations']:5d} {r['seconds']:8.2f}s  time {r['time_ratio']:.3f}  "
+            print(f"  {r['method']:13s} it {r['iterations']:5d} {r['seconds']:8.2f}s  time {r['time_ratio']:.3f}  "
                   f"t(1e-3) {r['t_1e-3_ratio']:.3f}  sse {r['sse_vs_lloyd']:+.1e}  rejected {r['rejected']}",
                   flush=True)
 
 
-def summary(df):
+def report(path=OUT):
+    df = pd.read_csv(path)
     p = df.pivot_table(index="config", columns="method", values="seconds")
     q = df.pivot_table(index="config", columns="method", values="sse_vs_lloyd")
     t3 = df.pivot_table(index="config", columns="method", values="t_1e-3_ratio")
-    return p, q, t3
-
-
-def report(path=OUT):
-    df = pd.read_csv(path)
-    p, q, t3 = summary(df)
     n = len(p)
     ratio = p.div(p["lloyd"], axis=0)
     pd.set_option("display.width", 250)
     print(ratio.round(3).to_string())
     print("median time ratio to Lloyd:\n" + ratio.median().round(3).to_string())
     print("median time-to-1e-3 ratio to Lloyd:\n" + t3.median().round(3).to_string())
-    o1 = int((ratio["oscillator"] <= 0.8).sum())
-    o2 = float((p["oscillator"] / p["squarem"]).median())
-    qq = float(q["oscillator"].max())
-    o3d = float((p["oscillator"] / p["decay"]).median())
-    o3c = float((p["oscillator"] / p["chain1"]).median())
-    print(f"O1 oscillator <= 0.8x Lloyd in {o1}/{n} (need {int(np.ceil(2 * n / 3))}) -> {o1 >= 2 * n / 3}")
-    print(f"O2 median oscillator / SQUAREM = {o2:.3f} (need <= 1.0) -> {o2 <= 1.0}")
-    print(f"Q  max final SSE vs Lloyd = {qq:+.2e} (need <= +1e-3) -> {qq <= 1e-3}")
-    print(f"meaningful: {o1 >= 2 * n / 3 and o2 <= 1.0 and qq <= 1e-3}")
-    print(f"O3 median oscillator / decay = {o3d:.3f}, oscillator / chain1 = {o3c:.3f} (oscillation helps if both <= 0.95)")
-    print(f"oscillator_raw: median time ratio {ratio['oscillator_raw'].median():.3f}, "
-          f"max SSE vs Lloyd {q['oscillator_raw'].max():+.2e}, not converged "
-          f"{int((~df[df.method == 'oscillator_raw'].converged.astype(bool)).sum())}")
-    return ratio
+    print("final SSE vs Lloyd (median, max):\n" + pd.DataFrame({"median": q.median(), "max": q.max()}).to_string())
+    verdict = {}
+    for m in ("damped", "damped_guard"):
+        d1 = int((ratio[m] <= 0.8).sum())
+        d2 = float((p[m] / p["squarem"]).median())
+        qm, qx = float(q[m].median()), float(q[m].max())
+        ok = d1 >= 2 * n / 3 and d2 <= 1.0 and qm <= 1e-3 and qx <= 1e-2
+        verdict[m] = ok
+        print(f"{m}: D1 {d1}/{n} at <= 0.8x Lloyd (need {int(np.ceil(2 * n / 3))}); D2 median vs SQUAREM {d2:.3f}; "
+              f"Q median SSE {qm:+.2e}, max {qx:+.2e} -> meaningful {ok}")
+    print(f"oscillation: median damped / decay = {float((p['damped'] / p['decay']).median()):.3f} (helps if <= 0.95)")
+    return ratio, verdict
 
 
 if __name__ == "__main__":
