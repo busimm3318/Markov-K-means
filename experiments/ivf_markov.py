@@ -454,6 +454,97 @@ def report(path=OUT):
     return s
 
 
+METHOD_KO = {"faiss10": "FAISS k-means 10회", "faiss25": "FAISS k-means 25회 (기본값)",
+             "converged": "수렴까지 (FAISS 방식)", "markov": "Markov-K-means 0.5 (FAISS 방식)",
+             "markov06": "Markov-K-means 0.6 (FAISS 방식)", "recall_stop": "재현율 기반 정지 (단순 구현)"}
+DATASET_KO = {"sift": "SIFT (100만 × 128)", "glove": "GloVe (118만 × 100, 각도)",
+              "dbpedia": "DBpedia OpenAI 임베딩 (31만 × 1536)"}
+
+
+def figure(path=OUT, out=None):
+    """Recall@10 at equal search time and at equal training time, per dataset (means over the seeds)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+
+    from experiments.accelerators_markov import _korean_font
+    from experiments.analyze_markov_tail import FIG, GRID as GRIDLINE, INK, INK2, SERIES, SURFACE
+
+    plt.rcParams.update({"font.family": _korean_font(), "axes.unicode_minus": False, "figure.facecolor": SURFACE})
+    df = pd.read_csv(path)
+    have = df.groupby("dataset").method.apply(set)
+    datasets = [d for d in DATASETS if d in have.index and {"faiss25", "markov"} <= have[d]]
+    colour = {"faiss10": INK2, "faiss25": INK, "converged": SERIES[1], "markov": SERIES[0], "markov06": SERIES[2],
+              "recall_stop": SERIES[3]}
+    style = {"faiss10": ":", "faiss25": "-", "converged": "-", "markov": "-", "markov06": "--", "recall_stop": "-."}
+    g = df.groupby(["dataset", "method", "nprobe"])[["recall", "query_ms", "ndis"]].mean().reset_index()
+    tr = df.groupby(["dataset", "method", "seed"]).first().reset_index().groupby(["dataset", "method"])[
+        ["train_seconds"]].mean()
+    fig, axes = plt.subplots(3, len(datasets), figsize=(5.6 * len(datasets) + 1, 13.2), squeeze=False)
+    for c, ds in enumerate(datasets):
+        h = g[g.dataset == ds]
+        # search time model: ms = a + b * vectors scanned (all methods, all nprobe)
+        A = np.c_[np.ones(len(h)), h.ndis]
+        coef, *_ = np.linalg.lstsq(A, h.query_ms, rcond=None)
+        pred = A @ coef
+        r2 = 1 - ((h.query_ms - pred) ** 2).sum() / ((h.query_ms - h.query_ms.mean()) ** 2).sum()
+        ax1, ax2, ax3 = axes[0, c], axes[1, c], axes[2, c]
+        base = h[h.method == "faiss25"].sort_values("nprobe")
+        tb = coef[0] + coef[1] * base.ndis.to_numpy()
+        grid = np.geomspace(tb.min(), tb.max(), 200)
+        for m in METHOD_KO:
+            q = h[h.method == m].sort_values("nprobe")
+            if not len(q):
+                continue
+            ax1.plot(q.query_ms, 100 * q.recall, style[m], color=colour[m], lw=1.8, marker="o", ms=3.5,
+                     label=METHOD_KO[m] if c == 0 else None)
+            tm = coef[0] + coef[1] * q.ndis.to_numpy()
+            rm = np.interp(np.log(grid), np.log(tm), q.recall)
+            rb = np.interp(np.log(grid), np.log(tb), base.recall)
+            ax2.plot(grid, 100 * (rm - rb), style[m], color=colour[m], lw=1.8)
+            if m in tr.loc[ds].index:
+                t = tr.loc[(ds, m), "train_seconds"]
+                r16 = q.set_index("nprobe").recall.get(16, np.nan)
+                ax3.scatter([t], [100 * r16], s=70, color=colour[m], edgecolor=SURFACE, zorder=3)
+                # the three converged runs land on one point: stack their labels to the left of it
+                dy = {"converged": 14, "markov": 0, "markov06": -14}.get(m)
+                xy = (6, 4) if dy is None else (-9, dy - 3)
+                ax3.annotate(METHOD_KO[m].split(" (")[0], (t, 100 * r16), xytext=xy, textcoords="offset points",
+                             fontsize=8.5, color=colour[m], ha="left" if dy is None else "right")
+        ax2.axhline(0, color=INK, lw=1.0)
+        for ax in (ax1, ax2, ax3):
+            ax.set_facecolor(SURFACE)
+            ax.set_xscale("log")
+            ax.grid(True, color=GRIDLINE, lw=0.8)
+            ax.tick_params(colors=INK2, labelsize=9)
+            # plain decimals on the log axes (the default 10^-1 labels need a minus glyph the font lacks)
+            ax.xaxis.set_major_locator(LogLocator(base=10, subs=(1.0, 2.0, 5.0)))
+            ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+            ax.xaxis.set_minor_formatter(NullFormatter())
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        ax1.set_title(DATASET_KO[ds], loc="left", fontsize=12, color=INK, fontweight="bold")
+        ax1.set_xlabel("질의 하나의 검색 시간 (ms, 실측, 로그)", color=INK2, fontsize=9.5)
+        ax1.set_ylabel("재현율@10 (%)", color=INK2, fontsize=9.5)
+        ax2.set_xlabel(f"질의 하나의 검색 시간 (ms, 비교한 벡터 수로 추정, R² = {r2:.3f})", color=INK2, fontsize=9.5)
+        ax2.set_ylabel("같은 검색 시간에서 FAISS 25회 대비 재현율 차이 (%p)", color=INK2, fontsize=9.5)
+        ax3.set_xlabel("인덱스 학습 시간 (초, 로그)", color=INK2, fontsize=9.5)
+        ax3.set_ylabel("그 인덱스의 재현율@10, nprobe = 16 (%)", color=INK2, fontsize=9.5)
+        lo, hi = ax3.get_ylim()
+        ax3.set_ylim(lo - 0.1 * (hi - lo), hi + 0.25 * (hi - lo))
+    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="lower center", ncol=3, frameon=False, fontsize=9.5,
+               labelcolor=INK2)
+    fig.suptitle("IVF 벡터 검색: 같은 시간을 썼을 때의 재현율 (윗줄·가운데: 검색 시간, 아랫줄: 학습 시간; 시드 2개 평균, nlist = 1024)",
+                 x=0.01, ha="left", fontsize=12.5, color=INK, fontweight="bold")
+    fig.tight_layout(rect=(0, 0.05, 1, 0.97))
+    out = out or os.path.join(FIG, "fig20_ivf_markov.png")
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+    return out
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "train":
@@ -466,3 +557,5 @@ if __name__ == "__main__":
         run(tuple(sys.argv[2:]) or DATASETS)
     elif cmd == "report":
         report(sys.argv[2] if len(sys.argv) > 2 else OUT)
+    elif cmd == "figure":
+        print(figure())
