@@ -51,6 +51,7 @@ dataset when either
 It is meaningful for vector search when this holds on at least 2 of the 3 datasets. markov06 is
 judged the same way (reported); the other methods are reported as references.
 
+    python -m experiments.ivf_markov fetch       # -> data/ann/*.hdf5, data/dbpedia_openai.npy
     python -m experiments.ivf_markov pilot
     python -m experiments.ivf_markov run         # -> results/ivf_markov.csv
     python -m experiments.ivf_markov report
@@ -78,6 +79,42 @@ METHODS = ("faiss10", "faiss25", "lloyd25", "converged", "markov", "markov06", "
 NPROBES = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 TARGETS = (0.90, 0.95)
 VAL_NPROBE, VAL_Q = 16, 1000
+
+
+ANN_URL = "http://ann-benchmarks.com/{}.hdf5"
+DBPEDIA_URL = "https://huggingface.co/datasets/KShivendu/dbpedia-entities-openai-1M/resolve/main/data/{}"
+DBPEDIA_SHARDS = ("train-00000-of-00026-3c7b99d1c7eda36e.parquet", "train-00001-of-00026-2b24035a6390fdcb.parquet",
+                  "train-00002-of-00026-b05ce48965853dad.parquet", "train-00003-of-00026-d116c3c239aa7895.parquet",
+                  "train-00004-of-00026-5c2bcfc39e1019cd.parquet", "train-00005-of-00026-b674673d537c6296.parquet",
+                  "train-00006-of-00026-56ad5cf7824f3ccd.parquet", "train-00007-of-00026-ff1a7a93f5f19199.parquet")
+
+
+def fetch():
+    """Download the three datasets into data/ (about 1 GB + 2.9 GB; needs h5py and pyarrow)."""
+    import shutil
+    import urllib.request
+
+    import pyarrow.parquet as pq
+
+    def get(url, path):
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with urllib.request.urlopen(url) as r, open(path + ".part", "wb") as f:
+                shutil.copyfileobj(r, f)
+            os.replace(path + ".part", path)
+
+    for f in ("sift-128-euclidean", "glove-100-angular"):
+        get(ANN_URL.format(f), os.path.join(DATA, "ann", f"{f}.hdf5"))
+    out = os.path.join(DATA, "dbpedia_openai.npy")
+    if not os.path.exists(out):
+        parts = []
+        for f in DBPEDIA_SHARDS:
+            path = os.path.join(DATA, "dbpedia", f)
+            get(DBPEDIA_URL.format(f), path)
+            parts.append(np.asarray(pq.read_table(path, columns=["openai"]).column("openai").to_pylist(),
+                                    dtype=np.float32))
+        np.save(out, np.concatenate(parts))           # 307,696 x 1536
+        shutil.rmtree(os.path.join(DATA, "dbpedia"))
 
 
 def load(name):
@@ -511,7 +548,9 @@ def figure(path=OUT, out=None):
                 # the three converged runs land on one point: stack their labels to the left of it
                 dy = {"converged": 14, "markov": 0, "markov06": -14}.get(m)
                 xy = (6, 4) if dy is None else (-9, dy - 3)
-                ax3.annotate(METHOD_KO[m].split(" (")[0], (t, 100 * r16), xytext=xy, textcoords="offset points",
+                # stacked labels start left of the leftmost of the three points, so none covers a point
+                at = t if dy is None else tr.loc[ds].reindex(["converged", "markov", "markov06"]).train_seconds.min()
+                ax3.annotate(METHOD_KO[m].split(" (")[0], (at, 100 * r16), xytext=xy, textcoords="offset points",
                              fontsize=8.5, color=colour[m], ha="left" if dy is None else "right")
         ax2.axhline(0, color=INK, lw=1.0)
         for ax in (ax1, ax2, ax3):
@@ -547,7 +586,9 @@ def figure(path=OUT, out=None):
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    if cmd == "train":
+    if cmd == "fetch":
+        fetch()
+    elif cmd == "train":
         train(sys.argv[2], int(sys.argv[3]), sys.argv[4])
     elif cmd == "pilot":
         p = os.path.join(RESULTS, "ivf_markov_pilot.csv")
